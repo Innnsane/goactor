@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"goactor/message/mm"
+	"goactor/storage"
 	"goactor/structs"
 	"time"
 )
@@ -13,7 +14,7 @@ const (
 	ActorDedupCap   int = 512
 	AliveTime           = time.Second * 5
 	SnapshotTime        = time.Second * 30
-	OffsetAdvanced      = 30
+	MessageAdvanced     = 30
 )
 
 type IActor interface {
@@ -38,41 +39,43 @@ type Actor[T IState] struct {
 	mailbox  chan mm.Message
 	mailFull bool
 	stop     chan struct{}
-	node     INode
+	shard    IShard
 
 	// timer is not for logic itself, only a trigger
 	// every time actor start should recheck and rebuild timer
 	timer *Timer
 
-	ctx            context.Context
-	cancel         context.CancelFunc
-	state          T
-	version        int64
-	handler        *Handlers[T]
-	idleTime       time.Duration
-	idleTimer      *time.Timer
-	aliveTimer     *time.Timer
-	dedup          *Dedup
-	offset         int64
-	offsetAdvanced int64
-	snapshotAt     time.Time
-	status         *structs.Status[int8]
+	ctx         context.Context
+	cancel      context.CancelFunc
+	state       T
+	version     int64
+	handler     *Handlers[T]
+	idleTime    time.Duration
+	idleTimer   *time.Timer
+	aliveTimer  *time.Timer
+	dedup       *Dedup
+	snapshotAt  time.Time
+	acknowledge *Acknowledge
+	status      *structs.Status[int8]
+	store       storage.IStore
 }
 
 func NewActor[T IState](config ActorConfig) *Actor[T] {
 	ctx, cancel := context.WithCancel(context.Background())
 	actorConfigEnsure(&config)
 	actor := &Actor[T]{
-		id:      config.Id,
-		typ:     config.Type,
-		mailbox: make(chan mm.Message, config.ChannelCap),
-		stop:    make(chan struct{}, 1),
-		node:    config.Node,
-		timer:   NewTimer(),
-		ctx:     ctx,
-		cancel:  cancel,
-		dedup:   NewDedup(config.DedupCap),
-		status:  structs.NewStatus(ActorStatusInit),
+		id:          config.Id,
+		typ:         config.Type,
+		mailbox:     make(chan mm.Message, config.ChannelCap),
+		stop:        make(chan struct{}, 1),
+		shard:       config.Shard,
+		timer:       NewTimer(),
+		ctx:         ctx,
+		cancel:      cancel,
+		dedup:       NewDedup(config.DedupCap),
+		acknowledge: NewAcknowledge(),
+		status:      structs.NewStatus(ActorStatusInit),
+		store:       config.Store,
 	}
 	return actor
 }
@@ -80,10 +83,12 @@ func NewActor[T IState](config ActorConfig) *Actor[T] {
 type ActorConfig struct {
 	Id   string
 	Type string
-	Node INode
 
 	ChannelCap int
 	DedupCap   int
+
+	Shard IShard
+	Store storage.IStore
 }
 
 func ActorConfigDefault() ActorConfig {
@@ -126,19 +131,22 @@ func (a *Actor[T]) Start() error {
 			if msg != nil {
 
 			}
+			// last snapshot
 			a.finish()
+			return
 		}()
 
 		a.status.SetStatus(ActorStatusRunning)
 
 		for {
+
 			select {
 			case msg := <-a.mailbox:
 				a.resetIdle()
 				a.handle(msg)
 			case <-a.idleTimer.C:
 				a.resetIdle()
-				a.signalSnapshot()
+				a.snapshot()
 				a.signalIdle()
 			case <-a.aliveTimer.C:
 				a.alive()
@@ -147,7 +155,6 @@ func (a *Actor[T]) Start() error {
 				a.handleTimerTrigger()
 			case <-a.stop:
 				a.startStopping()
-				a.drain()
 				a.beforeStop()
 				return
 			}
@@ -167,8 +174,18 @@ func (a *Actor[T]) Stop() {
 	}
 }
 
-func (a *Actor[T]) prepare() error {
-	return nil
+func (a *Actor[T]) prepare() (err error) {
+	ctx, cancel := context.WithCancel(a.ctx)
+	defer cancel()
+	load, err := a.store.Load(ctx, a.id)
+	if err != nil {
+		// log
+		return
+	}
+	a.state = load.State.(T)
+	a.version = load.Version
+	a.dedup.Restore(load.Dedup)
+	return
 }
 
 func (a *Actor[T]) startStopping() {
@@ -188,8 +205,7 @@ func (a *Actor[T]) drain() {
 
 func (a *Actor[T]) finish() {
 	a.cancel()
-	a.signalSnapshot()
-	a.signalStopped()
+	a.signalStopped(a.acknowledge.dead...)
 }
 
 func (a *Actor[T]) beforeStart() error {
@@ -202,6 +218,8 @@ func (a *Actor[T]) afterStart() {
 }
 
 func (a *Actor[T]) beforeStop() {
+	a.drain()
+	a.snapshot()
 }
 
 func (a *Actor[T]) resetIdle() {
@@ -214,13 +232,12 @@ func (a *Actor[T]) signalIdle() {
 
 func (a *Actor[T]) alive() {
 	now := Now()
-	isAdvanced := a.offsetAdvanced > 0
-	isAdvancedMuch := a.offsetAdvanced > OffsetAdvanced
+	isAdvanced := a.acknowledge.TotalLength() > 0
+	isAdvancedMuch := a.acknowledge.TotalLength() > MessageAdvanced
 	isPastMuch := now.Sub(a.snapshotAt) > SnapshotTime
 	if isAdvancedMuch || (isAdvanced && isPastMuch) {
-		a.signalSnapshot()
+		a.snapshot()
 		a.snapshotAt = now
-		a.offsetAdvanced = 0
 	}
 	a.aliveTimer.Reset(AliveTime)
 }
@@ -231,19 +248,35 @@ func (a *Actor[T]) signalAlive() {
 	})
 }
 
-func (a *Actor[T]) signalStopped() {
-	a.signal(mm.CmdActorStopped, mm.ActorStopped{})
+func (a *Actor[T]) signalStopped(messageIds ...string) {
+	a.signal(mm.CmdActorStopped, mm.ActorStopped{
+		DeadIds: messageIds,
+	})
 }
 
-func (a *Actor[T]) signalSnapshot() {
+func (a *Actor[T]) signalAckMessage() {
+	a.signal(mm.CmdActorAcknowledge, mm.ActorAcknowledge{})
+}
+
+func (a *Actor[T]) snapshot() {
 	snapshot := mm.ActorSnapshot{
 		ActorId: a.id,
 		Version: a.version,
-		Offset:  a.offset,
 		State:   a.state,
 		Dedup:   a.dedup.Ids(),
 	}
-	a.signal(mm.CmdActorSnapshot, snapshot)
+	ctx, cancel := context.WithCancel(a.ctx)
+	defer cancel()
+	_, err := a.store.Save(ctx, snapshot)
+	if err != nil {
+		// log
+		return
+	}
+
+	// only snapshot is succeed
+	acknowledge := a.acknowledge.Clone()
+	a.signal(mm.CmdActorAcknowledge, acknowledge)
+	a.acknowledge.Clear()
 }
 
 func (a *Actor[T]) signal(cmd string, payload any) {
@@ -253,8 +286,8 @@ func (a *Actor[T]) signal(cmd string, payload any) {
 			Type: a.typ,
 		},
 		Receiver: mm.MessageRef{
-			Id:   a.node.Id(),
-			Type: "node",
+			Id:   a.shard.Id(),
+			Type: "shard",
 		},
 		Type:    mm.MessageTypeMemory,
 		Command: cmd,
@@ -264,7 +297,7 @@ func (a *Actor[T]) signal(cmd string, payload any) {
 	// default behavior is blocking
 	// and wait for node channel space
 	select {
-	case a.node.Mailbox() <- m:
+	case a.shard.InsideMailbox() <- m:
 		return
 	}
 }
@@ -319,15 +352,7 @@ func (a *Actor[T]) AddTimer(key string, cmd string, payload any, when int64) {
 }
 
 func (a *Actor[T]) handle(m mm.Message) {
-	length := len(a.mailbox)
-	if length >= cap(a.mailbox)-1 {
-		a.mailFull = true
-	}
-	if a.mailFull && length <= cap(a.mailbox)/2 {
-		a.signal(mm.CmdActorReady, mm.ActorReady{})
-		a.mailFull = false
-	}
-
+	// TODO middlewares
 	// TODO Prometheus
 
 	switch m.Type {
@@ -343,21 +368,38 @@ func (a *Actor[T]) handle(m mm.Message) {
 }
 
 func (a *Actor[T]) handleNetwork(m mm.Message) {
+	defer func() {
+		msg := recover()
+		if msg != nil {
+			// log
+			a.acknowledge.Dead(m.MessageId)
+			panic(msg)
+		}
+	}()
+
 	if a.dedup.Has(m.MessageId) {
+		a.acknowledge.Ack(m.MessageId)
 		return
 	}
 	handler, ok := a.handler.GetHandler(m.Command)
 	if !ok {
+		a.acknowledge.Dead(m.MessageId)
 		return
 	}
 	ctx := NewContext(a, m)
 	err := handler(ctx)
 	if err != nil {
-		// TODO DLQ
+		a.acknowledge.NAckId(m.MessageId)
+		nack := a.acknowledge.nack.GetDefault(m.MessageId)
+		if nack.retry >= 3 {
+			a.acknowledge.Dead(m.MessageId)
+		}
+		// log
+		return
 	}
 
 	a.dedup.Add(m.MessageId)
-	a.offset = m.Offset
+	a.acknowledge.Ack(m.MessageId)
 }
 
 func (a *Actor[T]) handleMemory(m mm.Message) {

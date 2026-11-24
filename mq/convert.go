@@ -52,16 +52,13 @@ func ToMMMessage(message Message) (mm.Message, error) {
 		return mm.Message{}, fmt.Errorf("%w: key does not match receiver actor id", ErrInvalid)
 	}
 	result := mm.Message{
-		MessageMeta: mm.MessageMeta{
-			Offset:    message.Offset,
-			Sender:    metadata.Sender,
-			Receiver:  metadata.Receiver,
-			TraceId:   metadata.TraceID,
-			MessageId: metadata.MessageID,
-			Type:      metadata.Type,
-		},
-		Command: metadata.Command,
-		Payload: json.RawMessage(bytes.Clone(message.Value)),
+		Sender:    metadata.Sender,
+		Receiver:  metadata.Receiver,
+		TraceId:   metadata.TraceID,
+		MessageId: metadata.MessageID,
+		Type:      metadata.Type,
+		Command:   metadata.Command,
+		Payload:   json.RawMessage(bytes.Clone(message.Value)),
 	}
 	for _, header := range message.Headers {
 		if header.Key == sharedMetadataHeader {
@@ -126,10 +123,7 @@ func FromMMMessage(message mm.Message, topic string) (Message, error) {
 		headers = append(headers, Header{Key: header.Key, Value: bytes.Clone(header.Value)})
 	}
 	return Message{
-		TopicPartition: TopicPartition{
-			Topic: topic, Partition: mm.ActorShardID(actorID),
-		},
-		Offset:  message.Offset,
+		Topic: topic, Partition: mm.ActorShardID(actorID),
 		Key:     []byte(actorID),
 		Value:   value,
 		Headers: headers,

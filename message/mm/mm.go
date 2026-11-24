@@ -3,11 +3,13 @@ package mm
 import "time"
 
 const (
-	CmdActorSnapshot = "actor/snapshot"
-	CmdActorIdle     = "actor/idle"
-	CmdActorAlive    = "actor/alive"
-	CmdActorReady    = "actor/ready"
-	CmdActorStopped  = "actor/stopped"
+	CmdActorSnapshot    = "actor/snapshot"
+	CmdActorAcknowledge = "actor/acknowledge"
+	CmdActorIdle        = "actor/idle"
+	CmdActorAlive       = "actor/alive"
+	CmdActorReady       = "actor/ready"
+	CmdActorStopped     = "actor/stopped"
+	CmdActorKilled      = "actor/killed"
 )
 
 type ActorSnapshot struct {
@@ -17,6 +19,12 @@ type ActorSnapshot struct {
 	Offset    int64
 	State     any
 	Dedup     []string
+}
+
+type ActorAcknowledge struct {
+	AckIds  []string
+	NAckIds []string
+	DeadIds []string
 }
 
 type ActorIdle struct {
@@ -30,4 +38,5 @@ type ActorReady struct {
 }
 
 type ActorStopped struct {
+	DeadIds []string
 }

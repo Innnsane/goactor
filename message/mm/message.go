@@ -24,7 +24,6 @@ type MessageMeta struct {
 	Receiver  MessageRef
 	TraceId   string
 	MessageId string
-	Offset    int64
 	Type      MessageType
 }
 
